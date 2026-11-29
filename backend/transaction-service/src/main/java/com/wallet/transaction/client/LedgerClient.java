@@ -1,38 +1,58 @@
+
 package com.wallet.transaction.client;
 
-import com.wallet.transaction.entity.LedgerEntry;
-import com.wallet.transaction.repository.LedgerEntryRepository;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestTemplate;
+
 import java.math.BigDecimal;
-import java.time.LocalDateTime;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 @Component
 public class LedgerClient {
 
-    private final LedgerEntryRepository ledgerRepository;
+    private final RestTemplate restTemplate;
 
-    public LedgerClient(LedgerEntryRepository ledgerRepository) {
-        this.ledgerRepository = ledgerRepository;
+    public LedgerClient(RestTemplate restTemplate) {
+        this.restTemplate = restTemplate;
     }
 
     public String createEntry(
             Long transactionId,
-            Long walletId,
-            String entryType,
+            Long senderWalletId,
+            Long receiverWalletId,
             BigDecimal amount,
-            BigDecimal balanceAfter) {
+            String currency,
+            String description) {
 
-        LedgerEntry entry = new LedgerEntry();
+        String transactionReference = transactionId.toString();
 
-        entry.setTransactionId(transactionId);
-        entry.setWalletId(walletId);
-        entry.setEntryType(entryType);
-        entry.setAmount(amount);
-        entry.setBalanceAfter(balanceAfter);
-        entry.setCreatedAt(LocalDateTime.now());
+        Map<String, Object> request = new LinkedHashMap<>();
+        request.put("transactionId", transactionReference);
+        request.put("idempotencyKey", "TRANSFER-" + transactionReference);
+        request.put("senderWalletId", senderWalletId);
+        request.put("receiverWalletId", receiverWalletId);
+        request.put("amount", amount);
+        request.put("currency", currency);
+        request.put("description", description);
 
-        ledgerRepository.save(entry);
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
 
-        return "Ledger entry saved successfully";
+        HttpEntity<Map<String, Object>> entity =
+                new HttpEntity<>(request, headers);
+
+        ResponseEntity<String> response =
+                restTemplate.postForEntity(
+                        "http://SOA-PROJECT-LEDGER-SERVICE/ledger/transactions",
+                        entity,
+                        String.class
+                );
+
+        return response.getBody();
     }
 }

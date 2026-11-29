@@ -1,3 +1,4 @@
+
 package com.wallet.transaction.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -22,12 +23,6 @@ public class TransactionService {
     private final WalletClient walletClient;
     private final LedgerClient ledgerClient;
     private final ObjectMapper objectMapper;
-    public List<TransactionResponse> getAllTransactions() {
-        return transactionRepository.findAll()
-                .stream()
-                .map(this::toResponse)
-                .toList();
-    }
 
     public TransactionService(
             TransactionRepository transactionRepository,
@@ -41,12 +36,25 @@ public class TransactionService {
         this.objectMapper = objectMapper;
     }
 
+    public List<TransactionResponse> getAllTransactions() {
+
+        return transactionRepository.findAll()
+                .stream()
+                .map(this::toResponse)
+                .toList();
+    }
+
     public TransactionResponse sendMoney(
             Long senderWalletId,
             SendMoneyRequest request,
             String authorizationHeader) {
 
-        // Validate request
+        // 1. Validate request
+
+        if (senderWalletId == null) {
+            throw new IllegalArgumentException(
+                    "Sender wallet ID is required");
+        }
 
         if (request.getReceiverWalletId() == null) {
             throw new IllegalArgumentException(
@@ -65,7 +73,7 @@ public class TransactionService {
                     "Sender and receiver wallets must be different");
         }
 
-     // Validate sender wallet
+        // 2. Validate sender wallet
 
         String senderWalletJson = walletClient.getWallet(
                 senderWalletId,
@@ -75,7 +83,7 @@ public class TransactionService {
 
         validateWallet(senderWallet, "Sender");
 
-        // Validate receiver wallet
+        // 3. Validate receiver wallet
 
         String receiverWalletJson = walletClient.getWallet(
                 request.getReceiverWalletId(),
@@ -85,109 +93,143 @@ public class TransactionService {
 
         validateWallet(receiverWallet, "Receiver");
 
-        // Check sender balance
+        // 4. Validate currencies
+
+        String currency = senderWallet.get("currency").asText();
+
+        String receiverCurrency =
+                receiverWallet.get("currency").asText();
+
+        if (!currency.equalsIgnoreCase(receiverCurrency)) {
+            throw new IllegalArgumentException(
+                    "Sender and receiver wallet currencies must match");
+        }
+
+        // 5. Check sender balance
 
         BigDecimal senderBalance =
                 senderWallet.get("balance").decimalValue();
 
         if (senderBalance.compareTo(request.getAmount()) < 0) {
-            throw new IllegalArgumentException("Insufficient balance");
+            throw new IllegalArgumentException(
+                    "Insufficient balance");
         }
 
-        // Debit sender
+        // 6. Debit sender wallet
 
         String debitRequest = """
                 {
                     "amount": %s
                 }
-                """.formatted(request.getAmount());
+                """.formatted(request.getAmount().toPlainString());
 
-        String updatedSenderWalletJson = walletClient.debit(
+        walletClient.debit(
                 senderWalletId,
                 authorizationHeader,
                 debitRequest);
 
-        JsonNode updatedSenderWallet =
-                parseJson(updatedSenderWalletJson);
-
-        BigDecimal senderBalanceAfter =
-                updatedSenderWallet.get("balance").decimalValue();
-
-        // Credit receiver
+        // 7. Credit receiver wallet
 
         String depositRequest = """
                 {
                     "amount": %s
                 }
-                """.formatted(request.getAmount());
-
-        String updatedReceiverWalletJson;
+                """.formatted(request.getAmount().toPlainString());
 
         try {
 
-            updatedReceiverWalletJson = walletClient.deposit(
+            walletClient.deposit(
                     request.getReceiverWalletId(),
                     authorizationHeader,
                     depositRequest);
 
         } catch (Exception exception) {
 
-            // Compensating action:
-            // return the money to the sender if receiver credit fails.
+            // Compensate sender debit if receiver credit fails.
 
-            walletClient.deposit(
-                    senderWalletId,
-                    authorizationHeader,
-                    depositRequest);
+            try {
+                walletClient.deposit(
+                        senderWalletId,
+                        authorizationHeader,
+                        depositRequest);
+
+            } catch (Exception compensationException) {
+                exception.addSuppressed(compensationException);
+            }
 
             throw new IllegalStateException(
-                    "Receiver credit failed. Sender debit was compensated.",
+                    "Receiver credit failed. Sender compensation was attempted.",
                     exception);
         }
 
-        JsonNode updatedReceiverWallet =
-                parseJson(updatedReceiverWalletJson);
-
-        BigDecimal receiverBalanceAfter =
-                updatedReceiverWallet.get("balance").decimalValue();
-
-        // Create successful transaction record
+        // 8. Create transaction with PENDING status
 
         Transaction transaction = new Transaction();
 
         transaction.setSenderWalletId(senderWalletId);
-        transaction.setReceiverWalletId(request.getReceiverWalletId());
+        transaction.setReceiverWalletId(
+                request.getReceiverWalletId());
         transaction.setAmount(request.getAmount());
-        transaction.setStatus("SUCCESS");
+        transaction.setStatus("PENDING");
         transaction.setDescription(request.getDescription());
         transaction.setCreatedAt(LocalDateTime.now());
 
         Transaction savedTransaction =
                 transactionRepository.save(transaction);
 
-        // ============================================================
-        // CREATE LEDGER ENTRIES
-        // ============================================================
+        // 9. Post transaction to independent Ledger Service
 
-        // Sender DEBIT entry
+        try {
 
-        ledgerClient.createEntry(
-                savedTransaction.getId(),
-                senderWalletId,
-                "DEBIT",
-                request.getAmount(),
-                senderBalanceAfter
-        );
+            ledgerClient.createEntry(
+                    savedTransaction.getId(),
+                    senderWalletId,
+                    request.getReceiverWalletId(),
+                    request.getAmount(),
+                    currency,
+                    request.getDescription()
+            );
 
-        // Receiver CREDIT entry
+            // Ledger posting succeeded.
 
-        ledgerClient.createEntry(
-                savedTransaction.getId(),
-                request.getReceiverWalletId(),
-                "CREDIT",
-                request.getAmount(),
-                receiverBalanceAfter
-        );
+            savedTransaction.setStatus("SUCCESS");
+
+            transactionRepository.save(savedTransaction);
+
+        } catch (Exception ledgerException) {
+
+            // 10. Compensate wallet transfer if ledger posting fails.
+
+            try {
+
+                // Debit receiver to reverse the credit.
+
+                walletClient.debit(
+                        request.getReceiverWalletId(),
+                        authorizationHeader,
+                        debitRequest);
+
+                // Credit sender to restore original balance.
+
+                walletClient.deposit(
+                        senderWalletId,
+                        authorizationHeader,
+                        depositRequest);
+
+            } catch (Exception compensationException) {
+
+                ledgerException.addSuppressed(
+                        compensationException);
+            }
+
+            savedTransaction.setStatus("FAILED");
+
+            transactionRepository.save(savedTransaction);
+
+            throw new IllegalStateException(
+                    "Ledger posting failed. Wallet compensation was attempted.",
+                    ledgerException);
+        }
 
         return toResponse(savedTransaction);
     }
@@ -195,7 +237,8 @@ public class TransactionService {
     public List<TransactionResponse> getTransactions(Long walletId) {
 
         return transactionRepository
-                .findBySenderWalletIdOrReceiverWalletId(walletId, walletId)
+                .findBySenderWalletIdOrReceiverWalletId(
+                        walletId, walletId)
                 .stream()
                 .map(this::toResponse)
                 .toList();
@@ -230,14 +273,17 @@ public class TransactionService {
             JsonNode wallet,
             String walletType) {
 
-        if (wallet.get("id") == null) {
+        if (wallet == null ||
+                wallet.get("id") == null ||
+                wallet.get("balance") == null ||
+                wallet.get("currency") == null ||
+                wallet.get("status") == null) {
 
             throw new IllegalStateException(
-                    walletType + " wallet not found");
+                    walletType + " wallet response is incomplete");
         }
 
-        String status =
-                wallet.get("status").asText();
+        String status = wallet.get("status").asText();
 
         if (!"ACTIVE".equalsIgnoreCase(status)) {
 
